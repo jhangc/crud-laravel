@@ -1328,41 +1328,58 @@ class PdfController extends Controller
     }
     public function generateticket($id)
     {
-        $prestamo = Credito::find($id);
         $creditos = CreditoCliente::where('prestamo_id', $id)->get();
 
         // Obtener el usuario autenticado
         $user = auth()->user();
-
-        // Obtener la sucursal del usuario autenticado
-        $sucursal_id = $user->sucursal_id;
-
-        // Obtener la última transacción de caja abierta por el asesor (usuario actual)
-        $ultimaTransaccion = CajaTransaccion::where('user_id', $user->id)
-            ->whereNull('hora_cierre')
-            ->orderBy('created_at', 'desc')
-            ->first();
+        if (!$user) {
+            abort(403, 'Debe iniciar sesión para generar el ticket de desembolso.');
+        }
 
         // Calcular el monto total del grupo
         $montoTotalGrupo = $creditos->sum('monto_indivual');
 
-        // Crear el egreso
-        $egreso = Egreso::create([
-            'transaccion_id' => $ultimaTransaccion->id,
-            'prestamo_id' => $prestamo->id,
-            'fecha_egreso' => now()->toDateString(),
-            'hora_egreso' => now()->toTimeString(),
-            'monto' => $montoTotalGrupo,
-            'sucursal_id' => $sucursal_id,
-        ]);
+        // El desembolso se registra una sola vez. Si el préstamo ya tiene un egreso
+        // (reimpresión, recarga de la pestaña, doble clic), solo se vuelve a mostrar el ticket.
+        $prestamo = \Illuminate\Support\Facades\DB::transaction(function () use ($id, $user, $montoTotalGrupo) {
+            // Bloquea el préstamo para que dos solicitudes simultáneas no registren dos egresos
+            $prestamo = Credito::lockForUpdate()->findOrFail($id);
 
-        // Actualizar la cantidad de egresos en la transacción de caja
-        $ultimaTransaccion->cantidad_egresos = $ultimaTransaccion->cantidad_egresos + $montoTotalGrupo;
-        $ultimaTransaccion->save();
+            $yaDesembolsado = Egreso::where('prestamo_id', $prestamo->id)->exists();
+            if ($yaDesembolsado) {
+                return $prestamo;
+            }
 
-        // Actualizar el estado del préstamo a 'pagado'
-        $prestamo->estado = 'pagado';
-        $prestamo->save();
+            // Obtener la última transacción de caja abierta por el usuario actual
+            $ultimaTransaccion = CajaTransaccion::where('user_id', $user->id)
+                ->whereNull('hora_cierre')
+                ->orderBy('created_at', 'desc')
+                ->first();
+
+            if (!$ultimaTransaccion) {
+                abort(409, 'No tiene una caja abierta para registrar el desembolso.');
+            }
+
+            // Crear el egreso
+            Egreso::create([
+                'transaccion_id' => $ultimaTransaccion->id,
+                'prestamo_id' => $prestamo->id,
+                'fecha_egreso' => now()->toDateString(),
+                'hora_egreso' => now()->toTimeString(),
+                'monto' => $montoTotalGrupo,
+                'sucursal_id' => $user->sucursal_id,
+            ]);
+
+            // Actualizar la cantidad de egresos en la transacción de caja
+            $ultimaTransaccion->cantidad_egresos = $ultimaTransaccion->cantidad_egresos + $montoTotalGrupo;
+            $ultimaTransaccion->save();
+
+            // Actualizar el estado del préstamo a 'pagado'
+            $prestamo->estado = 'pagado';
+            $prestamo->save();
+
+            return $prestamo;
+        });
 
         $pdf = Pdf::loadView('pdf.ticket', compact('prestamo', 'creditos', 'montoTotalGrupo'))
             ->setPaper([0, 0, 205, 800]);
